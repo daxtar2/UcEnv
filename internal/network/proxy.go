@@ -35,6 +35,9 @@ type Exchange struct {
 	ReqBody  string
 	RespBody string
 	Err      string
+	// Session is the optional X-PCE-Session header. Mode A uses it to keep
+	// traffic queries inside one worker.
+	Session string
 }
 
 // Proxy is a split-egress HTTP proxy and CONNECT MITM.
@@ -258,13 +261,14 @@ func (p *Proxy) transport(channel string) *http.Transport {
 }
 
 func (p *Proxy) finish(ctx context.Context, w http.ResponseWriter, channel string, req *http.Request, reqBody []byte, resp *http.Response, inj *InjectResult, err error) {
-	rec := Exchange{Channel: channel, Host: requestHost(req), Method: req.Method, ReqBody: string(reqBody)}
-	if req.URL != nil {
+	rec := Exchange{Channel: channel, Host: requestHost(req), Method: req.Method, ReqBody: string(reqBody), Session: sessionHeader(req)}
+	if req != nil && req.URL != nil {
 		rec.Path = req.URL.Path
 	}
 	if err != nil {
 		rec.Err = p.scrub(err.Error())
 		status, rule, reason := classify(err, inj)
+		rec.Status = status
 		writeBlock(w, status, rule, p.scrub(reason))
 		p.record(ctx, rec)
 		return
@@ -282,6 +286,13 @@ func (p *Proxy) finish(ctx context.Context, w http.ResponseWriter, channel strin
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write([]byte(rec.RespBody))
 	p.record(ctx, rec)
+}
+
+func sessionHeader(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	return strings.TrimSpace(req.Header.Get("X-PCE-Session"))
 }
 
 func (p *Proxy) scrub(s string) string {
