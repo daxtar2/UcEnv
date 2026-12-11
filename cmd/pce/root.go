@@ -8,5 +8,6 @@ func newRootCmd() *cobra.Command {
 		Short: "PentestControlEnv host control plane",
 	}
 	cmd.AddCommand(newValidateCmd())
+	cmd.AddCommand(newApproveCmd())
 	return cmd
 }
