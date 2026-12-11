@@ -1,0 +1,12 @@
+{
+  "engagement_id": "sample",
+  "snapshot_id": "snap_init",
+  "kind": "script",
+  "interpreter": "bash",
+  "script": "echo verified-ok",
+  "assertions": [
+    {"type": "exit_code", "expected": "0"},
+    {"type": "body_contains", "expected": "verified-ok"}
+  ],
+  "timeout_sec": 5
+}

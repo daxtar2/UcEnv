@@ -9,5 +9,8 @@ func newRootCmd() *cobra.Command {
 	}
 	cmd.AddCommand(newValidateCmd())
 	cmd.AddCommand(newApproveCmd())
+	cmd.AddCommand(newVerifyLogCmd())
+	cmd.AddCommand(newExportCmd())
+	cmd.AddCommand(newReplayCmd())
 	return cmd
 }
