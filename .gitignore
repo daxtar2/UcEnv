@@ -1,0 +1,5 @@
+/pce
+/pce-agentd
+*.exe
+*.test
+/bin/

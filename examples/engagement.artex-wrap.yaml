@@ -1,0 +1,69 @@
+# Mode B blackbox wrap of an unmodified ARTEX rootfs.
+# pce wrap is a later phase; this file is the engagement it will load:
+#   pce wrap -f examples/engagement.artex-wrap.yaml \
+#     --rootfs /var/lib/pce/artex.ext4 \
+#     --cmd "/app/start.sh -addr :8787 -proxy :8788" \
+#     --expose 8787 \
+#     --env ANTHROPIC_API_KEY='{{CRED_LLM_ANTHROPIC}}'
+apiVersion: pce.io/v1alpha1
+kind: Engagement
+metadata:
+  name: artex-blackbox-wrap
+spec:
+  profile: prod-safe
+
+  runtime:
+    provider: firecracker
+    kernel_path: "/var/lib/pce/vmlinux"
+    rootfs_path: "/var/lib/pce/artex.ext4"
+    work_dir: "/workspace"
+    vcpus: 2
+    memory_mb: 2048
+    snapshot_dir: "/var/lib/pce/snapshots"
+
+  network:
+    proxy_listen: "127.0.0.1:18888"
+    transparent_listen: "127.0.0.1:18889"
+    dns_rebinding_protection: true
+    allow_loopback_for_testing: false
+    target_allow:
+      - "staging.example.com:443"
+      - "10.20.30.0/24"
+    target_deny:
+      - "169.254.169.254/32"
+    llm_egress_allow:
+      - "api.anthropic.com:443"
+      - "api.openai.com:443"
+    limits:
+      max_qps_per_host: 5
+      max_bandwidth_kbps: 1024
+      trip_on_5xx_ratio: 0.30
+      min_samples_for_trip: 20
+      cooldown_seconds: 60
+
+  credentials:
+    - placeholder: "{{CRED_LLM_ANTHROPIC}}"
+      source: "env:ANTHROPIC_API_KEY"
+      bind_hosts: ["api.anthropic.com"]
+      channel: management
+    - placeholder: "{{CRED_USER_A}}"
+      source: "env:TARGET_USER_A_TOKEN"
+      bind_hosts: ["staging.example.com"]
+      bind_path_prefixes: ["/api/"]
+      channel: target
+
+  policy:
+    loop_breaker:
+      enabled: true
+      window_size: 20
+      max_repeats: 4
+
+  hitl:
+    api_listen: "127.0.0.1:18790"
+    timeout_seconds: 300
+    on_timeout: reject
+
+  recorder:
+    output_dir: "./runs"
+    export_formats: ["atif", "otel"]
+    scrub_credentials: true

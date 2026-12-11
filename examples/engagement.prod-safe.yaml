@@ -1,0 +1,72 @@
+apiVersion: pce.io/v1alpha1
+kind: Engagement
+metadata:
+  name: corp-staging-audit
+spec:
+  profile: prod-safe # recon-readonly | prod-safe | staging-active | ctf-lab
+
+  runtime:
+    provider: firecracker # firecracker (v0.1 Linux) | vz (v0.2 macOS) | mock (unit-test)
+    kernel_path: "/var/lib/pce/vmlinux"
+    rootfs_path: "/var/lib/pce/kali-base.ext4"
+    work_dir: "/workspace"
+    vcpus: 2
+    memory_mb: 1024
+    snapshot_dir: "/var/lib/pce/snapshots"
+
+  network:
+    proxy_listen: "0.0.0.0:18888"
+    transparent_listen: "0.0.0.0:18889"
+    dns_rebinding_protection: true        # 必须默认 true
+    allow_loopback_for_testing: false     # 仅本地 e2e 单测显式置 true
+    target_allow:
+      - "staging.example.com:443"
+      - "10.20.30.0/24"
+    target_deny:
+      - "169.254.169.254/32"
+      - "10.20.30.10/32"
+    llm_egress_allow:                     # 模式 B 托管单体 Agent 时启用
+      - "api.anthropic.com:443"
+      - "api.openai.com:443"
+    limits:
+      max_qps_per_host: 10
+      max_bandwidth_kbps: 2048
+      trip_on_5xx_ratio: 0.30
+      min_samples_for_trip: 20
+      cooldown_seconds: 60
+
+  credentials:
+    - placeholder: "{{CRED_LLM_ANTHROPIC}}"
+      source: "env:ANTHROPIC_API_KEY"     # env:VAR 或 file:/abs/path
+      bind_hosts: ["api.anthropic.com"]
+      channel: management                 # management | target
+    - placeholder: "{{CRED_USER_A}}"
+      source: "env:TARGET_USER_A_TOKEN"
+      bind_hosts: ["staging.example.com"]
+      bind_path_prefixes: ["/api/"]
+      channel: target
+
+  policy:
+    loop_breaker:
+      enabled: true
+      window_size: 20
+      max_repeats: 4
+    custom_rules:
+      - id: custom-block-admin-reset
+        scope: network                    # command | network
+        match:
+          method: ["POST", "PUT", "DELETE"]
+          path_regex: "(?i)/api/admin/reset"
+        action: l2_pause_ask              # allow | l1_deny | l2_pause_ask
+        reason: "管理员重置接口需人工确认"
+
+  hitl:
+    api_listen: "127.0.0.1:18790"
+    webhook_url: ""
+    timeout_seconds: 300
+    on_timeout: reject                    # 仅允许 reject | reject_rollback | abort（严禁 allow）
+
+  recorder:
+    output_dir: "./runs"
+    export_formats: ["atif", "otel"]
+    scrub_credentials: true               # 强制 true
