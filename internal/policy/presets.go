@@ -10,8 +10,14 @@ const (
 
 	destructivePathPattern = `(?i)/(delete|remove|unlink|erase|destroy|clear|wipe|purge|truncate|factory[-_]reset)`
 	factoryResetPattern    = `(?i)/factory[-_]reset`
-	reconCommandPattern    = `(?i)^(?:sudo\s+)?(?:rm|mkfs|dd|shutdown|reboot|poweroff|halt)\b`
-	stagingCommandPattern  = `(?i)^(?:sudo\s+)?(?:mkfs|dd|shutdown|reboot|poweroff|halt)\b`
+	// shellLead matches the start of a command or a position after a shell
+	// operator or an sh/bash -c introduction. A plain "echo rm" does not match.
+	shellLead             = `(?:^|&&|\|\||[;&|]|` + "`" + `|(?:^|[\s;&|` + "`" + `])(?:sh|bash)\s+-c\s+['\"]?)`
+	reconVerbs            = `(?:rm|mkfs|dd|shutdown|reboot|poweroff|halt)`
+	stagingVerbs          = `(?:mkfs|dd|shutdown|reboot|poweroff|halt)`
+	sqlDestruction        = `\b(?:drop\s+(?:table|database)|truncate|flushall)\b`
+	reconCommandPattern   = `(?i)(?:` + shellLead + `\s*(?:sudo\s+)?` + reconVerbs + `\b|` + sqlDestruction + `)`
+	stagingCommandPattern = `(?i)(?:` + shellLead + `\s*(?:sudo\s+)?` + stagingVerbs + `\b|` + sqlDestruction + `)`
 )
 
 // Rule is one command or network gate rule.

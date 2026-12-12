@@ -203,6 +203,9 @@ func (a *agent) tcpForward(p runtime.TCPForwardParams) (*runtime.TCPForwardResul
 			return nil, err
 		}
 	}
+	if p.WaitMs < 0 {
+		return &runtime.TCPForwardResult{ID: id}, nil
+	}
 	wait := p.WaitMs
 	if wait <= 0 {
 		wait = 50

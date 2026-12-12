@@ -10,9 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pentest-control-env/pce/internal/recorder"
@@ -181,21 +181,9 @@ func (s *Session) accept(ctx context.Context, ln net.Listener, port int) {
 func (s *Session) serveConn(ctx context.Context, client net.Conn, port int) {
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(30 * time.Second))
-	req, err := http.ReadRequest(bufio.NewReader(client))
-	if err != nil {
-		return
-	}
-	raw, err := httputil.DumpRequest(req, true)
-	if err != nil {
+	if err := streamForward(ctx, s.forward, s.Sandbox, port, client); err != nil && !errors.Is(err, io.EOF) {
 		s.writeBad(client, err)
-		return
 	}
-	resp, err := s.forward.Exchange(ctx, s.Sandbox, port, raw)
-	if err != nil {
-		s.writeBad(client, err)
-		return
-	}
-	_, _ = client.Write(resp)
 }
 
 func (s *Session) writeBad(client net.Conn, err error) {
@@ -222,6 +210,18 @@ type ProtocolForwarder struct {
 	Sandbox   runtime.SandboxID
 }
 
+// DialControl opens one vsock session to pce-agentd.
+func (f *ProtocolForwarder) DialControl(ctx context.Context, sandbox runtime.SandboxID) (net.Conn, error) {
+	if f == nil || f.Transport == nil {
+		return nil, errors.New("wrapper: control transport is nil")
+	}
+	id := sandbox
+	if id == "" {
+		id = f.Sandbox
+	}
+	return f.Transport.Dial(ctx, id, runtime.GuestAgentPort)
+}
+
 // Exchange dials the guest agent and exchanges one HTTP message.
 func (f *ProtocolForwarder) Exchange(ctx context.Context, sandbox runtime.SandboxID, port int, request []byte) ([]byte, error) {
 	if f == nil || f.Transport == nil {
@@ -237,6 +237,110 @@ func (f *ProtocolForwarder) Exchange(ctx context.Context, sandbox runtime.Sandbo
 	}
 	defer conn.Close()
 	return exchangeConn(ctx, conn, port, request)
+}
+
+func streamForward(ctx context.Context, fwd Forwarder, sandbox runtime.SandboxID, port int, client net.Conn) error {
+	dial := func() (net.Conn, error) {
+		switch f := fwd.(type) {
+		case *LoopbackForwarder:
+			return f.DialControl(ctx, sandbox)
+		case *ProtocolForwarder:
+			return f.DialControl(ctx, sandbox)
+		default:
+			return nil, errors.New("wrapper: forwarder cannot stream")
+		}
+	}
+	conn, err := dial()
+	if err != nil {
+		return err
+	}
+	var opened runtime.TCPForwardResult
+	err = runtime.Call(ctx, conn, "tcp-open", runtime.MethodTCPForward, runtime.TCPForwardParams{Port: port, WaitMs: -1}, &opened)
+	conn.Close()
+	if err != nil {
+		return err
+	}
+	id := opened.ID
+	if id == "" {
+		return errors.New("wrapper: tcp_forward returned no id")
+	}
+	errCh := make(chan error, 2)
+	var seq atomic.Int64
+	next := func() string { return strconv.FormatInt(seq.Add(1), 10) }
+	go func() {
+		buf := make([]byte, 32*1024)
+		for {
+			_ = client.SetReadDeadline(time.Now().Add(30 * time.Second))
+			n, rerr := client.Read(buf)
+			if n > 0 {
+				c, derr := dial()
+				if derr != nil {
+					errCh <- derr
+					return
+				}
+				var out runtime.TCPForwardResult
+				cerr := runtime.Call(ctx, c, id+"-w-"+next(), runtime.MethodTCPForward, runtime.TCPForwardParams{
+					ID: id, DataB64: base64.StdEncoding.EncodeToString(buf[:n]), WaitMs: -1,
+				}, &out)
+				c.Close()
+				if cerr != nil {
+					errCh <- cerr
+					return
+				}
+			}
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+		}
+	}()
+	go func() {
+		for {
+			if ctx.Err() != nil {
+				errCh <- ctx.Err()
+				return
+			}
+			c, derr := dial()
+			if derr != nil {
+				errCh <- derr
+				return
+			}
+			callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			var out runtime.TCPForwardResult
+			cerr := runtime.Call(callCtx, c, id+"-r-"+next(), runtime.MethodTCPForward, runtime.TCPForwardParams{ID: id, WaitMs: 200}, &out)
+			cancel()
+			c.Close()
+			if cerr != nil {
+				errCh <- cerr
+				return
+			}
+			if out.DataB64 != "" {
+				chunk, decErr := base64.StdEncoding.DecodeString(out.DataB64)
+				if decErr != nil {
+					errCh <- decErr
+					return
+				}
+				if _, werr := client.Write(chunk); werr != nil {
+					errCh <- werr
+					return
+				}
+			}
+			if out.EOF {
+				errCh <- io.EOF
+				return
+			}
+		}
+	}()
+	err = <-errCh
+	if c, derr := dial(); derr == nil {
+		var out runtime.TCPForwardResult
+		_ = runtime.Call(context.Background(), c, id+"-close", runtime.MethodTCPForward, runtime.TCPForwardParams{ID: id, Close: true, WaitMs: -1}, &out)
+		c.Close()
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 func exchangeConn(ctx context.Context, conn net.Conn, port int, request []byte) ([]byte, error) {
@@ -325,6 +429,11 @@ func (f *LoopbackForwarder) Dial(ctx context.Context, _ runtime.SandboxID, _ uin
 	return d.DialContext(ctx, "tcp", f.ln.Addr().String())
 }
 
+// DialControl opens one connection to the in-process agent.
+func (f *LoopbackForwarder) DialControl(ctx context.Context, sandbox runtime.SandboxID) (net.Conn, error) {
+	return f.Dial(ctx, sandbox, runtime.GuestAgentPort)
+}
+
 // Exchange forwards one HTTP request through the loopback agent.
 func (f *LoopbackForwarder) Exchange(ctx context.Context, sandbox runtime.SandboxID, port int, request []byte) ([]byte, error) {
 	conn, err := f.Dial(ctx, sandbox, runtime.GuestAgentPort)
@@ -379,6 +488,9 @@ func (a *loopbackAgent) tcpForward(p runtime.TCPForwardParams) (*runtime.TCPForw
 		if _, err := conn.Write(data); err != nil {
 			return nil, err
 		}
+	}
+	if p.WaitMs < 0 {
+		return &runtime.TCPForwardResult{ID: id}, nil
 	}
 	wait := p.WaitMs
 	if wait <= 0 {

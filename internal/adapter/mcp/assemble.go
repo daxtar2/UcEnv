@@ -2,9 +2,12 @@ package mcp
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pentest-control-env/pce/internal/config"
@@ -35,6 +38,9 @@ func Assemble(eng *config.Engagement, rt runtime.RuntimeProvider) (*Host, error)
 	if err != nil {
 		return nil, err
 	}
+	if eng.Spec.HITL.WebhookURL != "" {
+		hitl.Notifiers = append(hitl.Notifiers, policy.WebhookNotifier{URL: eng.Spec.HITL.WebhookURL})
+	}
 	creds, err := loadCreds(eng.Spec.Credentials)
 	if err != nil {
 		return nil, err
@@ -64,6 +70,10 @@ func Assemble(eng *config.Engagement, rt runtime.RuntimeProvider) (*Host, error)
 	host.Log = log
 	host.LogPath = logPath
 	host.Scrub = scrub
+	ca, err := network.LoadOrCreateCA(filepath.Join(logDir, "ca"))
+	if err != nil {
+		return nil, err
+	}
 	host.Spec = runtime.SandboxSpec{
 		EngagementID: eng.Metadata.Name,
 		KernelPath:   eng.Spec.Runtime.KernelPath,
@@ -71,15 +81,46 @@ func Assemble(eng *config.Engagement, rt runtime.RuntimeProvider) (*Host, error)
 		WorkDir:      eng.Spec.Runtime.WorkDir,
 		VCPUs:        eng.Spec.Runtime.VCPUs,
 		MemoryMB:     eng.Spec.Runtime.MemoryMB,
+		CACertPEM:    ca.CertificatePEM(),
+	}
+	host.Enforcer = newEnforcer(eng.Spec.Runtime.Provider)
+	host.Net = network.SandboxNetConfig{
+		ProxyPort:        portOf(eng.Spec.Network.ProxyListen),
+		TransparentPort:  portOf(eng.Spec.Network.TransparentListen),
+		TargetAllowCIDRs: cidrs(eng.Spec.Network.TargetAllow),
+		TargetDenyCIDRs:  cidrs(eng.Spec.Network.TargetDeny),
 	}
 	proxy := &network.Proxy{
 		Target:     dialer(eng, "target"),
 		Management: dialer(eng, "management"),
 		Creds:      creds,
 		Health:     healthFrom(eng),
+		CA:         ca,
 	}
 	host.WireProxy(proxy)
 	return host, nil
+}
+
+func portOf(listen string) int {
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func cidrs(entries []string) []string {
+	var out []string
+	for _, entry := range entries {
+		if strings.Contains(entry, "/") {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // Handler is the MCP HTTP handler for this host.

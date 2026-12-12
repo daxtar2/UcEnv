@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,8 +25,16 @@ type CloneRuntime interface {
 	Destroy(ctx context.Context, id runtime.SandboxID) error
 }
 
+// ReplayVia is the host path Clean-Replay is allowed to use.
+// HTTP sequences go through Proxy. Script replays copy scrubbed log lines
+// whose session or replay_id matches this run.
+type ReplayVia struct {
+	Proxy http.Handler
+	Log   *Log
+}
+
 // RunReplay clones a clean snapshot, runs the PoC, diffs baseline vs attack, and destroys the clone.
-func RunReplay(ctx context.Context, rt CloneRuntime, spec ReplaySpec, scrub Scrubber) (*ReplayResult, error) {
+func RunReplay(ctx context.Context, rt CloneRuntime, spec ReplaySpec, scrub Scrubber, via *ReplayVia) (*ReplayResult, error) {
 	if rt == nil {
 		return nil, fmt.Errorf("replay: runtime is nil")
 	}
@@ -42,7 +53,11 @@ func RunReplay(ctx context.Context, rt CloneRuntime, spec ReplaySpec, scrub Scru
 		}
 		return scrub.Scrub(s)
 	}
-	result := &ReplayResult{ReplayID: newReplayID(), AttackTraffic: []TrafficRecord{}}
+	replayID := spec.ReplayID
+	if replayID == "" {
+		replayID = newReplayID()
+	}
+	result := &ReplayResult{ReplayID: replayID, AttackTraffic: []TrafficRecord{}}
 	timeout := time.Duration(spec.TimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -64,8 +79,18 @@ func RunReplay(ctx context.Context, rt CloneRuntime, spec ReplaySpec, scrub Scru
 			result.Stdout = clean(res.Stdout)
 			result.Stderr = clean(res.Stderr)
 		}
+		if via != nil && via.Log != nil {
+			result.AttackTraffic = append(result.AttackTraffic, trafficForReplay(via.Log, result.ReplayID, clean)...)
+		}
 	case "http_sequence":
-		client := &http.Client{Timeout: timeout}
+		if via == nil || via.Proxy == nil {
+			return nil, fmt.Errorf("replay: http_sequence requires the split-egress proxy")
+		}
+		client, closeProxy, err := proxyClient(via.Proxy, timeout)
+		if err != nil {
+			return nil, err
+		}
+		defer closeProxy()
 		if spec.Baseline != nil {
 			rec, err := doHTTP(client, *spec.Baseline, clean)
 			if err != nil {
@@ -102,6 +127,78 @@ func RunReplay(ctx context.Context, rt CloneRuntime, spec ReplaySpec, scrub Scru
 	}
 	result.DurationMs = time.Since(start).Milliseconds()
 	return result, nil
+}
+
+func proxyClient(proxy http.Handler, timeout time.Duration) (*http.Client, func(), error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, nil, err
+	}
+	srv := &http.Server{Handler: proxy, ReadHeaderTimeout: timeout}
+	go func() { _ = srv.Serve(ln) }()
+	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String()}
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+	}
+	return client, func() { _ = srv.Close() }, nil
+}
+
+func trafficForReplay(log *Log, replayID string, clean func(string) string) []TrafficRecord {
+	events, err := log.Events()
+	if err != nil {
+		return nil
+	}
+	var out []TrafficRecord
+	for _, ev := range events {
+		if ev.Kind != EventHTTP {
+			continue
+		}
+		if ev.SessionID != replayID && replayField(ev.Data) != replayID {
+			continue
+		}
+		raw, err := json.Marshal(ev.Data)
+		if err != nil {
+			continue
+		}
+		var data struct {
+			TrafficID string `json:"traffic_id"`
+			Method    string `json:"method"`
+			URL       string `json:"url"`
+			Status    int    `json:"status"`
+			ReqBody   string `json:"req_body"`
+			RespBody  string `json:"resp_body"`
+		}
+		if json.Unmarshal(raw, &data) != nil {
+			continue
+		}
+		id := data.TrafficID
+		if id == "" {
+			id = fmt.Sprintf("t-%d", ev.Seq)
+		}
+		out = append(out, TrafficRecord{
+			ID:       id,
+			Method:   clean(data.Method),
+			URL:      clean(data.URL),
+			Status:   data.Status,
+			ReqBody:  clean(data.ReqBody),
+			RespBody: clean(data.RespBody),
+		})
+	}
+	return out
+}
+
+func replayField(data any) string {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	s, _ := m["replay_id"].(string)
+	return s
 }
 
 func doHTTP(client *http.Client, req ReplayHTTPReq, clean func(string) string) (TrafficRecord, error) {
@@ -241,6 +338,7 @@ type ReplaySpec struct {
 	Requests     []ReplayHTTPReq   `json:"requests,omitempty"`
 	Assertions   []ReplayAssertion `json:"assertions,omitempty"`
 	TimeoutSec   int               `json:"timeout_sec,omitempty"`
+	ReplayID     string            `json:"replay_id,omitempty"`
 }
 
 type ReplayHTTPReq struct {

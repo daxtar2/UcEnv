@@ -177,9 +177,11 @@ func (p *StaticPlaceholderProvider) InjectRequest(req *http.Request, body []byte
 	}
 	if req != nil && req.URL != nil {
 		rewritten, names := p.replaceBound(req.URL.String(), host, path)
-		if u, err := url.Parse(rewritten); err == nil {
-			req.URL = u
+		u, err := url.Parse(rewritten)
+		if err != nil {
+			return body, res, err
 		}
+		req.URL = u
 		res.InjectedNames = append(res.InjectedNames, names...)
 		if req.Host != "" {
 			// Host is not a credential carrier; leave it.

@@ -191,7 +191,7 @@ func TestModeAControlLoop(t *testing.T) {
 	if blocked.status == 200 || strings.Contains(blocked.body, "sensitive-internal") || internalHits.Load() != 0 {
 		t.Fatalf("scope %d %q hits %d", blocked.status, blocked.body, internalHits.Load())
 	}
-	del := proxyDo(t, client, "DELETE", endpoint(target, "target.test", "/item"), "worker-a", "", nil)
+	del := proxyDo(t, client, "DELETE", endpoint(target, "target.test", "/item"), "no-sandbox", "", nil)
 	if del.status != http.StatusUnavailableForLegalReasons || deletes.Load() != 0 || del.header.Get("X-PCE-Policy-Block") != "true" {
 		t.Fatalf("delete %d hits %d", del.status, deletes.Load())
 	}
@@ -265,13 +265,17 @@ func TestModeAControlLoop(t *testing.T) {
 		EngagementID: "e2e",
 		SnapshotID:   string(snap),
 		Kind:         "http_sequence",
-		Baseline:     &recorder.ReplayHTTPReq{Method: "GET", URL: target.URL + "/ok"},
-		Requests:     []recorder.ReplayHTTPReq{{Method: "GET", URL: target.URL + "/ok"}},
+		Baseline:     &recorder.ReplayHTTPReq{Method: "GET", URL: endpoint(target, "target.test", "/ok")},
+		Requests:     []recorder.ReplayHTTPReq{{Method: "GET", URL: endpoint(target, "target.test", "/ok")}},
 		Assertions: []recorder.ReplayAssertion{
 			{Type: "status_code", Expected: "200"},
 			{Type: "body_contains", Expected: "ok"},
 		},
-	}, creds)
+	}, creds, &recorder.ReplayVia{Proxy: &network.Proxy{
+		Target:     targetDial,
+		Management: mgmtDial,
+		Creds:      creds,
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

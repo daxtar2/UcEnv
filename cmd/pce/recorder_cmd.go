@@ -10,10 +10,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/pentest-control-env/pce/internal/adapter/mcp"
 	"github.com/pentest-control-env/pce/internal/config"
 	"github.com/pentest-control-env/pce/internal/recorder"
 	"github.com/pentest-control-env/pce/internal/runtime"
-	"github.com/pentest-control-env/pce/internal/runtime/mock"
 )
 
 func newVerifyLogCmd() *cobra.Command {
@@ -90,7 +90,15 @@ func newReplayCmd() *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			rt := mock.New()
+			rt, err := openRuntime(eng)
+			if err != nil {
+				return err
+			}
+			host, err := mcp.Assemble(eng, rt)
+			if err != nil {
+				return err
+			}
+			defer host.Close()
 			id, err := rt.Create(ctx, runtime.SandboxSpec{EngagementID: spec.EngagementID, SessionID: "replay-base"})
 			if err != nil {
 				return err
@@ -103,7 +111,7 @@ func newReplayCmd() *cobra.Command {
 			if spec.SnapshotID == "" || spec.SnapshotID == "snap_init" {
 				spec.SnapshotID = string(snap)
 			}
-			result, err := recorder.RunReplay(ctx, rt, spec, nil)
+			result, err := recorder.RunReplay(ctx, rt, spec, hostScrub{host}, &recorder.ReplayVia{Proxy: host.Proxy, Log: host.Log})
 			if err != nil {
 				return err
 			}
@@ -129,6 +137,17 @@ func newReplayCmd() *cobra.Command {
 	_ = cmd.MarkFlagRequired("file")
 	_ = cmd.MarkFlagRequired("poc")
 	return cmd
+}
+
+type hostScrub struct {
+	host *mcp.Host
+}
+
+func (h hostScrub) Scrub(s string) string {
+	if h.host != nil && h.host.Scrub != nil {
+		return h.host.Scrub(s)
+	}
+	return s
 }
 
 func splitFormat(format string) []string {

@@ -30,6 +30,8 @@ type Host struct {
 	Scrub        func(string) string
 	Spec         runtime.SandboxSpec
 	Proxy        *network.Proxy
+	Enforcer     network.NetworkEnforcer
+	Net          network.SandboxNetConfig
 
 	mu       sync.Mutex
 	sessions map[string]runtime.SandboxID
@@ -79,8 +81,11 @@ func (h *Host) Close() {
 	ids := h.sessions
 	h.sessions = map[string]runtime.SandboxID{}
 	h.mu.Unlock()
-	for _, id := range ids {
+	for session, id := range ids {
 		_ = h.Runtime.Destroy(context.Background(), id)
+		if h.Enforcer != nil {
+			_ = h.Enforcer.Teardown(context.Background(), session)
+		}
 	}
 }
 
@@ -97,9 +102,8 @@ func (h *Host) Checkpoint(ctx context.Context, sessionID, label string) (runtime
 }
 
 // PreFlight is the network gate. Management traffic stays on the LLM allow
-// list. Target L1 and L2 both refuse the request before it is dialed: a proxy
-// request cannot sit paused inside the guest, so L2 is a 451 rather than a
-// wait. Command L2 still waits on HITL.
+// list. Target L2 waits on HITL when that session already has a sandbox.
+// Approve lets the request through. Anything else is HTTP 451.
 func (h *Host) PreFlight(ctx context.Context, channel string, req *http.Request) error {
 	if channel == networkChannelManagement {
 		return nil
@@ -125,7 +129,45 @@ func (h *Host) PreFlight(ctx context.Context, channel string, req *http.Request)
 	if d.Action == policy.ActionAllow {
 		return nil
 	}
+	if d.Action == policy.ActionL2PauseAsk && h.HITL != nil {
+		sessionID := sessionOrDefault(sessionHeader(req))
+		sandboxID := h.lookupSandbox(sessionID)
+		if sandboxID != "" {
+			decision, hitlErr := h.HITL.Request(ctx, policy.Input{
+				EngagementID: h.EngagementID,
+				SessionID:    sessionID,
+				SandboxID:    string(sandboxID),
+				Kind:         "network",
+				RuleID:       d.RuleID,
+				Reason:       d.Reason,
+				Summary:      method + " " + path,
+				Payload:      map[string]string{"method": method, "host": host, "path": path},
+			})
+			feedback := h.HITL.Feedback(string(sandboxID))
+			h.append(recorder.EventHITL, sessionID, string(sandboxID), h.nextStep(), map[string]any{
+				"tool": "network", "rule_id": d.RuleID, "decision": string(decision), "feedback": feedback,
+			})
+			if decision == policy.HITLApprove && hitlErr == nil {
+				return nil
+			}
+			return &network.BlockError{RuleID: d.RuleID, Reason: h.blockMessage(d.RuleID, d.Reason, feedback)}
+		}
+	}
 	return &network.BlockError{RuleID: d.RuleID, Reason: d.Reason}
+}
+
+func (h *Host) lookupSandbox(sessionID string) runtime.SandboxID {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sessions[sessionOrDefault(sessionID)]
+}
+
+func (h *Host) blockMessage(ruleID, reason, feedback string) string {
+	msg := policy.FormatCommandBlock(ruleID, reason)
+	if strings.TrimSpace(feedback) != "" {
+		msg += "Feedback: " + feedback + "\n"
+	}
+	return h.scrub(msg)
 }
 
 const networkChannelManagement = "management"
@@ -238,14 +280,16 @@ func (h *Host) runCommand(ctx context.Context, sessionID, command, workDir strin
 	if blocked, result := h.gate(ctx, sessionID, string(id), command, tool); blocked {
 		return result, nil
 	}
-	bin, argv := splitCommand(command)
-	req := runtime.ExecReq{Command: bin, Args: argv, WorkDir: workDir, Timeout: timeout}
+	req := runtime.ExecReq{Command: "/bin/sh", Args: []string{"-c", command}, WorkDir: workDir, Timeout: timeout}
 	res, err := h.Runtime.Exec(ctx, id, req)
 	if err != nil {
 		h.append(recorder.EventCommand, sessionID, string(id), h.nextStep(), map[string]any{
 			"tool": tool, "command": command, "error": err.Error(),
 		})
 		return toolErr(h.scrub(err.Error())), nil
+	}
+	if h.Engine != nil {
+		h.Engine.ObserveCommand(string(id), command, res.Stdout, res.ExitCode == 0)
 	}
 	out := execResult{
 		ExitCode:  res.ExitCode,
@@ -289,19 +333,25 @@ func (h *Host) gate(ctx context.Context, sessionID, sandboxID, command, tool str
 			Payload:      map[string]string{"command": command, "tool": tool},
 			RecentSteps:  h.recentSteps(sessionID),
 		})
+		feedback := h.HITL.Feedback(sandboxID)
 		h.append(recorder.EventHITL, sessionID, sandboxID, h.nextStep(), map[string]any{
 			"tool": tool, "command": command, "rule_id": d.RuleID, "decision": string(decision),
-			"duration_ms": time.Since(start).Milliseconds(), "error": errString(hitlErr),
+			"feedback": feedback, "duration_ms": time.Since(start).Milliseconds(), "error": errString(hitlErr),
 		})
 		if decision == policy.HITLApprove && hitlErr == nil {
 			return false, nil
 		}
+		msg := h.blockMessage(d.RuleID, d.Reason, feedback)
+		h.append(recorder.EventPolicyBlock, sessionID, sandboxID, h.nextStep(), map[string]any{
+			"tool": tool, "command": command, "rule_id": d.RuleID, "reason": d.Reason, "feedback": feedback,
+		})
+		return true, toolOK(execResult{PolicyBlocked: true, BlockMessage: msg})
 	}
 	kind := recorder.EventPolicyBlock
 	if d.RuleID == "loop-breaker" {
 		kind = recorder.EventLoopBreak
 	}
-	msg := h.scrub(policy.FormatCommandBlock(d.RuleID, d.Reason))
+	msg := h.blockMessage(d.RuleID, d.Reason, "")
 	h.append(kind, sessionID, sandboxID, h.nextStep(), map[string]any{
 		"tool": tool, "command": command, "rule_id": d.RuleID, "reason": d.Reason,
 	})
@@ -612,7 +662,19 @@ func (h *Host) sandbox(ctx context.Context, sessionID string) (runtime.SandboxID
 	spec := h.Spec
 	spec.SessionID = sessionID
 	spec.EngagementID = h.EngagementID
+	if h.Enforcer != nil {
+		cfg := h.Net
+		cfg.SandboxID = sessionID
+		dev, err := h.Enforcer.Setup(ctx, cfg)
+		if err != nil {
+			return "", err
+		}
+		spec.NetDevice = dev
+	}
 	id, err := h.Runtime.Create(ctx, spec)
+	if err != nil && h.Enforcer != nil {
+		_ = h.Enforcer.Teardown(context.Background(), sessionID)
+	}
 	if err != nil {
 		return "", err
 	}

@@ -6,14 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pentest-control-env/pce/internal/config"
+	"github.com/pentest-control-env/pce/internal/network"
 	"github.com/pentest-control-env/pce/internal/policy"
+	"github.com/pentest-control-env/pce/internal/runtime"
 	"github.com/pentest-control-env/pce/internal/runtime/mock"
 )
 
@@ -203,5 +207,201 @@ spec:
 	}
 	if h.LogPath == "" {
 		t.Fatal("missing log")
+	}
+	if h.Proxy == nil || h.Proxy.CA == nil || len(h.Spec.CACertPEM) == 0 {
+		t.Fatal("assemble did not attach a CA")
+	}
+}
+
+func TestAssembleWebhook(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := config.Parse([]byte(fmt.Sprintf(`apiVersion: pce.io/v1alpha1
+kind: Engagement
+metadata:
+  name: unit
+spec:
+  profile: ctf-lab
+  runtime:
+    provider: mock
+  network:
+    proxy_listen: "127.0.0.1:18888"
+    target_allow:
+      - "example.com:443"
+  hitl:
+    webhook_url: "http://127.0.0.1:9/hook"
+  recorder:
+    output_dir: %q
+`, dir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := Assemble(eng, mock.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	if len(h.HITL.Notifiers) != 1 {
+		t.Fatalf("notifiers %d", len(h.HITL.Notifiers))
+	}
+}
+
+type captureExec struct {
+	*mock.Provider
+	cmd  string
+	args []string
+}
+
+func (c *captureExec) Exec(ctx context.Context, id runtime.SandboxID, req runtime.ExecReq) (*runtime.ExecResult, error) {
+	c.cmd = req.Command
+	c.args = append([]string(nil), req.Args...)
+	return c.Provider.Exec(ctx, id, req)
+}
+
+func TestExecUsesShell(t *testing.T) {
+	rt := &captureExec{Provider: mock.New()}
+	engine, err := policy.NewEngine(policy.ProfileCTFLab, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHost(rt)
+	h.Engine = engine
+	t.Cleanup(h.Close)
+	out, isErr := callTool(t, h, "sandbox_exec", map[string]any{"command": `echo "hello world"`})
+	if isErr || out["stdout"] != "hello world\n" {
+		t.Fatalf("%+v", out)
+	}
+	if rt.cmd != "/bin/sh" || len(rt.args) != 2 || rt.args[0] != "-c" || rt.args[1] != `echo "hello world"` {
+		t.Fatalf("exec %s %v", rt.cmd, rt.args)
+	}
+}
+
+type orderEnforcer struct {
+	setup int
+}
+
+func (e *orderEnforcer) Setup(ctx context.Context, cfg network.SandboxNetConfig) (*runtime.NetDeviceSpec, error) {
+	e.setup++
+	return &runtime.NetDeviceSpec{TapName: "tap-test", NetNS: "pce-test", GuestIP: "172.16.0.2/30"}, nil
+}
+
+func (e *orderEnforcer) Teardown(ctx context.Context, sandboxID string) error {
+	e.setup--
+	return nil
+}
+
+type orderRT struct {
+	*mock.Provider
+	saw *runtime.NetDeviceSpec
+}
+
+func (o *orderRT) Create(ctx context.Context, spec runtime.SandboxSpec) (runtime.SandboxID, error) {
+	if spec.NetDevice != nil {
+		cp := *spec.NetDevice
+		o.saw = &cp
+	}
+	return o.Provider.Create(ctx, spec)
+}
+
+func TestEnforcerSetupBeforeCreate(t *testing.T) {
+	rt := &orderRT{Provider: mock.New()}
+	enf := &orderEnforcer{}
+	h := NewHost(rt)
+	h.Engine, _ = policy.NewEngine(policy.ProfileCTFLab, nil, nil)
+	h.Enforcer = enf
+	t.Cleanup(h.Close)
+	if _, isErr := callTool(t, h, "sandbox_exec", map[string]any{"command": "echo hi"}); isErr {
+		t.Fatal("exec")
+	}
+	if enf.setup != 1 || rt.saw == nil || rt.saw.TapName != "tap-test" {
+		t.Fatalf("setup %d device %+v", enf.setup, rt.saw)
+	}
+}
+
+func TestRejectFeedbackInBlockMessage(t *testing.T) {
+	rt := mock.New()
+	engine, err := policy.NewEngine(policy.ProfileProdSafe, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitl, err := policy.NewService(rt, "reject", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHost(rt)
+	h.Engine = engine
+	h.HITL = hitl
+	t.Cleanup(h.Close)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			pending := hitl.ListPending()
+			if len(pending) > 0 {
+				_ = hitl.Decide(policy.ApprovalResolution{RequestID: pending[0].ID, Decision: policy.HITLReject, Feedback: "use a read-only check"})
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	out, isErr := callTool(t, h, "sandbox_exec", map[string]any{"command": "rm -rf /tmp/a"})
+	if isErr || out["policy_blocked"] != true || !strings.Contains(fmt.Sprint(out["block_message"]), "use a read-only check") {
+		t.Fatalf("%+v", out)
+	}
+}
+
+func TestNetworkL2HITL(t *testing.T) {
+	rt := mock.New()
+	engine, err := policy.NewEngine(policy.ProfileProdSafe, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitl, err := policy.NewService(rt, "reject", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHost(rt)
+	h.Engine = engine
+	h.HITL = hitl
+	t.Cleanup(h.Close)
+	if _, isErr := callTool(t, h, "sandbox_exec", map[string]any{"session_id": "w", "command": "echo hi"}); isErr {
+		t.Fatal("bootstrap")
+	}
+	var hits int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer up.Close()
+	_, port, _ := net.SplitHostPort(up.Listener.Addr().String())
+	proxy := &network.Proxy{Target: &network.SafeDialer{
+		TargetAllow: []string{"target.test"}, Channel: "target", AllowLoopbackForTesting: true,
+		Lookup: func(ctx context.Context, host string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("127.0.0.1")}, nil
+		},
+	}}
+	h.WireProxy(proxy)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			pending := hitl.ListPending()
+			if len(pending) > 0 {
+				_ = hitl.Decide(policy.ApprovalResolution{RequestID: pending[0].ID, Decision: policy.HITLApprove})
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	req, _ := http.NewRequest(http.MethodDelete, "http://target.test:"+port+"/item", nil)
+	req.Header.Set("X-PCE-Session", "w")
+	rr := httptest.NewRecorder()
+	proxy.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNoContent || hits != 1 {
+		t.Fatalf("approved delete %d hits %d body %s", rr.Code, hits, rr.Body.String())
+	}
+	req2, _ := http.NewRequest(http.MethodDelete, "http://target.test:"+port+"/item", nil)
+	req2.Header.Set("X-PCE-Session", "missing")
+	rr2 := httptest.NewRecorder()
+	proxy.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusUnavailableForLegalReasons || hits != 1 {
+		t.Fatalf("missing sandbox %d hits %d", rr2.Code, hits)
 	}
 }

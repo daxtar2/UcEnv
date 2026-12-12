@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -49,13 +50,14 @@ type Service struct {
 	Scrub     func(string) string
 	Now       func() time.Time
 
-	mu      sync.Mutex
-	pending map[string]*waiter
+	mu       sync.Mutex
+	pending  map[string]*waiter
+	feedback map[string]string
 }
 
 type waiter struct {
 	req ApprovalRequest
-	ch  chan HITLDecision
+	ch  chan ApprovalResolution
 }
 
 // NewService validates on_timeout. "allow" is rejected.
@@ -118,12 +120,12 @@ func (s *Service) Request(ctx context.Context, in Input) (HITLDecision, error) {
 		RuleID:       in.RuleID,
 		Reason:       s.scrub(in.Reason),
 		Summary:      s.scrub(in.Summary),
-		Payload:      in.Payload,
+		Payload:      s.scrubPayload(in.Payload),
 		RecentSteps:  s.lastSteps(in.RecentSteps),
 		CreatedAt:    now,
 		ExpiresAt:    now.Add(s.Timeout),
 	}
-	w := &waiter{req: req, ch: make(chan HITLDecision, 1)}
+	w := &waiter{req: req, ch: make(chan ApprovalResolution, 1)}
 	s.mu.Lock()
 	s.pending[reqID] = w
 	s.mu.Unlock()
@@ -141,23 +143,43 @@ func (s *Service) Request(ctx context.Context, in Input) (HITLDecision, error) {
 			return s.OnTimeout, fmt.Errorf("%w: notify: %v", ErrFailClosed, err)
 		}
 	}
-	var decision HITLDecision
+	var resolution ApprovalResolution
 	timer := time.NewTimer(s.Timeout)
 	defer timer.Stop()
 	select {
-	case decision = <-w.ch:
+	case resolution = <-w.ch:
 	case <-timer.C:
-		decision = s.OnTimeout
+		resolution = ApprovalResolution{Decision: s.OnTimeout}
 	case <-ctx.Done():
-		decision = s.OnTimeout
+		resolution = ApprovalResolution{Decision: s.OnTimeout}
 	}
-	if !allowedDecision(decision) {
-		decision = s.OnTimeout
+	if !allowedDecision(resolution.Decision) {
+		resolution.Decision = s.OnTimeout
 	}
-	if err := s.apply(ctx, id, snap, decision); err != nil {
-		return s.OnTimeout, fmt.Errorf("%w: apply %s: %v", ErrFailClosed, decision, err)
+	s.remember(in.SandboxID, resolution.Feedback)
+	if err := s.apply(ctx, id, snap, resolution.Decision); err != nil {
+		return s.OnTimeout, fmt.Errorf("%w: apply %s: %v", ErrFailClosed, resolution.Decision, err)
 	}
-	return decision, nil
+	return resolution.Decision, nil
+}
+
+// Feedback returns the human note from the latest decision for a sandbox.
+func (s *Service) Feedback(sandboxID string) string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.feedback[sandboxID]
+}
+
+func (s *Service) remember(sandboxID, feedback string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.feedback == nil {
+		s.feedback = map[string]string{}
+	}
+	s.feedback[sandboxID] = feedback
 }
 
 // ListPending returns a copy of the pending approval cards.
@@ -183,7 +205,7 @@ func (s *Service) Decide(res ApprovalResolution) error {
 		return ErrNotPending
 	}
 	select {
-	case w.ch <- res.Decision:
+	case w.ch <- res:
 		return nil
 	default:
 		return ErrNotPending
@@ -219,6 +241,41 @@ func (s *Service) scrub(v string) string {
 		return v
 	}
 	return s.Scrub(v)
+}
+
+func (s *Service) scrubPayload(v any) any {
+	if v == nil {
+		return nil
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return s.scrub(fmt.Sprint(v))
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return s.scrub(string(raw))
+	}
+	return s.scrubValue(decoded)
+}
+
+func (s *Service) scrubValue(v any) any {
+	switch t := v.(type) {
+	case string:
+		return s.scrub(t)
+	case []any:
+		for i := range t {
+			t[i] = s.scrubValue(t[i])
+		}
+		return t
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			out[s.scrub(k)] = s.scrubValue(val)
+		}
+		return out
+	default:
+		return t
+	}
 }
 
 func (s *Service) now() time.Time {

@@ -17,8 +17,8 @@ func TestRenderNFTDefaultDrop(t *testing.T) {
 		SandboxID:        "sb-1",
 		ProxyPort:        18888,
 		TransparentPort:  18889,
-		TargetAllowCIDRs: []string{"10.20.30.0/24"},
-		TargetDenyCIDRs:  []string{"10.20.30.10/32"},
+		TargetAllowCIDRs: []string{"10.20.30.0/24", "2001:db8:1::/48"},
+		TargetDenyCIDRs:  []string{"10.20.30.10/32", "2001:db8::/32"},
 	}, dev)
 	if err != nil {
 		t.Fatal(err)
@@ -34,10 +34,24 @@ func TestRenderNFTDefaultDrop(t *testing.T) {
 		"ip daddr 10.20.30.0/24 limit rate 20/second accept",
 		`redirect to :18889`,
 		`iifname "tap-pce01" drop`,
+		"tcp dport { 18888, 18889 } accept",
+		"ip6 daddr 2001:db8::/32 drop",
+		"ip6 daddr 2001:db8:1::/48 limit rate 20/second accept",
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("missing %q in\n%s", want, script)
 		}
+	}
+	input := script[strings.Index(script, "chain input"):strings.Index(script, "chain forward")]
+	forward := script[strings.Index(script, "chain forward"):]
+	if strings.Contains(input, "10.20.30.0/24") || strings.Contains(input, "2001:db8") {
+		t.Fatalf("allow and deny CIDRs belong on forward, not input:\n%s", input)
+	}
+	if !strings.Contains(forward, "ip daddr 10.20.30.10/32 drop") || !strings.Contains(forward, "ip6 daddr 2001:db8::/32 drop") {
+		t.Fatalf("forward missing family-specific deny:\n%s", forward)
+	}
+	if strings.Contains(script, "ip daddr 2001:db8") {
+		t.Fatalf("ipv6 cidr rendered as ip daddr:\n%s", script)
 	}
 }
 

@@ -2,6 +2,8 @@ package policy
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -429,6 +431,121 @@ func (g *gateRT) Rollback(ctx context.Context, id runtime.SandboxID, snap runtim
 	return nil
 }
 func (g *gateRT) Destroy(ctx context.Context, id runtime.SandboxID) error { return nil }
+
+func TestCommandChainsAndSQL(t *testing.T) {
+	recon, err := NewEngine(ProfileReconReadonly, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{
+		"echo ok; rm -rf /tmp/x",
+		"echo ok && rm -rf /tmp/x",
+		"echo ok || halt",
+		"echo ok | rm -rf /tmp/x",
+		`sh -c "rm -rf /tmp/x"`,
+		"DROP TABLE users",
+		"drop database app",
+		"TRUNCATE sessions",
+		"FLUSHALL",
+	} {
+		if d := recon.EvalCommand(context.Background(), CommandEvalInput{Command: cmd, SandboxID: "sb"}); d.Action != ActionL1Deny {
+			t.Fatalf("%s %+v", cmd, d)
+		}
+	}
+	if d := recon.EvalCommand(context.Background(), CommandEvalInput{Command: "echo rm", SandboxID: "sb"}); d.Action == ActionL1Deny {
+		t.Fatalf("echo rm %+v", d)
+	}
+	staging, err := NewEngine(ProfileStagingActive, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := staging.EvalCommand(context.Background(), CommandEvalInput{Command: "echo ok && dd if=/dev/zero of=/dev/sda", SandboxID: "sb"}); d.Action != ActionL2PauseAsk {
+		t.Fatalf("chain dd %+v", d)
+	}
+	if d := staging.EvalCommand(context.Background(), CommandEvalInput{Command: "rm -rf /tmp", SandboxID: "sb"}); d.Action == ActionL2PauseAsk {
+		t.Fatalf("staging rm %+v", d)
+	}
+}
+
+func TestLoopKeepsPortsAndVariedSuccess(t *testing.T) {
+	got := Normalize("curl http://10.1.2.3:8080/page/12 id=42")
+	if strings.Contains(got, "<n>") || !strings.Contains(got, "8080") || !strings.Contains(got, "/page/12") || !strings.Contains(got, "id=42") {
+		t.Fatalf("normalize %q", got)
+	}
+	b := NewLoopBreaker(20, 4)
+	for i := 0; i < 6; i++ {
+		if b.Record("sb", "id") {
+			t.Fatal("varied success tripped the breaker")
+		}
+		b.Observe("sb", "id", fmt.Sprintf("uid=%d", i), true)
+	}
+	same := NewLoopBreaker(20, 4)
+	tripped := false
+	for i := 0; i < 4; i++ {
+		tripped = same.Record("sb", "id")
+		same.Observe("sb", "id", "uid=0", true)
+	}
+	if !tripped {
+		t.Fatal("identical success output should still trip")
+	}
+}
+
+type payloadNote struct {
+	payload any
+}
+
+func (n *payloadNote) Notify(ctx context.Context, req ApprovalRequest) error {
+	n.payload = req.Payload
+	return nil
+}
+
+func TestHITLScrubsPayloadAndKeepsFeedback(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	svc, err := NewService(&gateRT{release: release}, "reject", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Scrub = func(s string) string { return strings.ReplaceAll(s, "SECRET", "{{CRED}}") }
+	note := &payloadNote{}
+	svc.Notifiers = []HITLNotifier{note}
+	done := make(chan error, 1)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			pending := svc.ListPending()
+			if len(pending) > 0 {
+				done <- svc.Decide(ApprovalResolution{RequestID: pending[0].ID, Decision: HITLReject, Feedback: "stop now"})
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		done <- errNoDecision
+	}()
+	_, err = svc.Request(context.Background(), Input{
+		SandboxID: "sb", RuleID: "r",
+		Payload: map[string]any{"cmd": "SECRET", "nested": map[string]any{"v": "SECRET"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(note.payload)
+	if strings.Contains(string(raw), "SECRET") || !strings.Contains(string(raw), "{{CRED}}") {
+		t.Fatalf("payload %s", raw)
+	}
+	if svc.Feedback("sb") != "stop now" {
+		t.Fatalf("feedback %q", svc.Feedback("sb"))
+	}
+}
+
+var errNoDecision = errString("no decision")
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 func waitPending(t *testing.T, svc *Service) {
 	t.Helper()

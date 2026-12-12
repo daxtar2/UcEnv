@@ -17,10 +17,20 @@ import (
 	"github.com/pentest-control-env/pce/internal/runtime"
 )
 
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "pce-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestAgentExecPingFSAndTCP(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "agent.sock"))
+	ln, err := net.Listen("unix", filepath.Join(shortDir(t), "agent.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +47,7 @@ func TestAgentExecPingFSAndTCP(t *testing.T) {
 		t.Fatalf("ping %+v %v", pong, err)
 	}
 
-	dir := t.TempDir()
+	dir := shortDir(t)
 	payload := []byte("hello-agent")
 	var wrote runtime.OKResult
 	if err := runtime.Call(callCtx, conn, "fs-w", runtime.MethodFSWrite, runtime.FSWriteParams{
@@ -117,7 +127,7 @@ func TestAgentExecPingFSAndTCP(t *testing.T) {
 func TestExecTimeoutKillsProcessGroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "agent.sock"))
+	ln, err := net.Listen("unix", filepath.Join(shortDir(t), "agent.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +136,7 @@ func TestExecTimeoutKillsProcessGroup(t *testing.T) {
 	conn := dialAgent(t, ln.Addr().String())
 	defer conn.Close()
 
-	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	pidFile := filepath.Join(shortDir(t), "child.pid")
 	script := "sleep 60 & echo $! > " + shellQuote(pidFile) + "; wait"
 	callCtx, cancelCall := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelCall()
@@ -160,7 +170,7 @@ func TestExecTimeoutKillsProcessGroup(t *testing.T) {
 }
 
 func TestExecCancelKillsProcessGroup(t *testing.T) {
-	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	pidFile := filepath.Join(shortDir(t), "child.pid")
 	script := "sleep 60 & echo $! > " + shellQuote(pidFile) + "; wait"
 	callCtx, cancelCall := context.WithCancel(context.Background())
 	go func() {
@@ -199,7 +209,7 @@ func TestExecCancelKillsProcessGroup(t *testing.T) {
 func TestPTYEcho(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "agent.sock"))
+	ln, err := net.Listen("unix", filepath.Join(shortDir(t), "agent.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +255,7 @@ func TestPTYEcho(t *testing.T) {
 func TestConcurrentPing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "agent.sock"))
+	ln, err := net.Listen("unix", filepath.Join(shortDir(t), "agent.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +280,7 @@ func TestConcurrentPing(t *testing.T) {
 }
 
 func TestSuperviseStopsProcessGroup(t *testing.T) {
-	pidFile := filepath.Join(t.TempDir(), "sup.pid")
+	pidFile := filepath.Join(shortDir(t), "sup.pid")
 	script := "sleep 60 & echo $! > " + shellQuote(pidFile) + "; wait"
 	ctx, cancel := context.WithCancel(context.Background())
 	stop, err := supervise(ctx, []string{"/bin/sh", "-c", script})
