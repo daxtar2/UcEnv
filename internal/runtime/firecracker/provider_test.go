@@ -334,6 +334,30 @@ func errUnsupported(method string) error { return unsupported(method) }
 
 func (u unsupported) Error() string { return "unsupported " + string(u) }
 
+func TestDestroyRemovesDiskCopy(t *testing.T) {
+	dir := t.TempDir()
+	p, err := New(Options{StateDir: dir, StartVM: func(ctx context.Context, apiSock, vsockSock string) (func(), error) {
+		return func() {}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmDir := filepath.Join(dir, "sb")
+	if err := os.MkdirAll(vmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vmDir, "rootfs.ext4"), []byte("disk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.vms[runtime.SandboxID("sb")] = &vm{id: "sb", dir: vmDir}
+	if err := p.Destroy(context.Background(), "sb"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(vmDir); !os.IsNotExist(err) {
+		t.Fatalf("disk copy remains: %v", err)
+	}
+}
+
 func containsAll(got []string, want ...string) bool {
 	seen := map[string]bool{}
 	for _, g := range got {

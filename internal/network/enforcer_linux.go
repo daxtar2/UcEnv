@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -138,28 +139,75 @@ func RenderNFT(cfg SandboxNetConfig, dev *runtime.NetDeviceSpec) (string, error)
 	fmt.Fprintf(&b, "    type nat hook prerouting priority dstnat; policy accept;\n")
 	fmt.Fprintf(&b, "    iifname %q tcp dport { 80, 443 } redirect to :%d\n", dev.TapName, tport)
 	fmt.Fprintf(&b, "  }\n")
+	proxyPort := cfg.ProxyPort
+	if proxyPort == 0 {
+		proxyPort = 18888
+	}
 	fmt.Fprintf(&b, "  chain input {\n")
 	fmt.Fprintf(&b, "    type filter hook input priority 0; policy drop;\n")
 	fmt.Fprintf(&b, "    iifname %q ct state established,related accept\n", dev.TapName)
+	fmt.Fprintf(&b, "    iifname %q tcp dport { %s } accept\n", dev.TapName, nftPorts(proxyPort, tport))
 	fmt.Fprintf(&b, "    iifname %q ip daddr 169.254.169.254 drop\n", dev.TapName)
 	fmt.Fprintf(&b, "    iifname %q ip daddr 169.254.0.0/16 drop\n", dev.TapName)
 	fmt.Fprintf(&b, "    iifname %q ip daddr 127.0.0.0/8 drop\n", dev.TapName)
 	fmt.Fprintf(&b, "    iifname %q ip6 daddr fe80::/10 drop\n", dev.TapName)
 	fmt.Fprintf(&b, "    iifname %q ip6 daddr ::1 drop\n", dev.TapName)
-	for _, cidr := range cfg.TargetDenyCIDRs {
-		fmt.Fprintf(&b, "    iifname %q ip daddr %s drop\n", dev.TapName, cidr)
-	}
-	for _, cidr := range cfg.TargetAllowCIDRs {
-		fmt.Fprintf(&b, "    iifname %q meta l4proto { tcp, udp, icmp } ip daddr %s limit rate 20/second accept\n", dev.TapName, cidr)
-	}
 	fmt.Fprintf(&b, "    iifname %q drop\n", dev.TapName)
 	fmt.Fprintf(&b, "  }\n")
 	fmt.Fprintf(&b, "  chain forward {\n")
 	fmt.Fprintf(&b, "    type filter hook forward priority 0; policy drop;\n")
+	writeCIDRRules(&b, dev.TapName, cfg.TargetDenyCIDRs, "drop")
+	writeCIDRRules(&b, dev.TapName, cfg.TargetAllowCIDRs, "limit")
 	fmt.Fprintf(&b, "    iifname %q drop\n", dev.TapName)
 	fmt.Fprintf(&b, "  }\n")
 	fmt.Fprintf(&b, "}\n")
 	return b.String(), nil
+}
+
+func nftPorts(a, b int) string {
+	if a == b || b == 0 {
+		return strconv.Itoa(a)
+	}
+	if a == 0 {
+		return strconv.Itoa(b)
+	}
+	return strconv.Itoa(a) + ", " + strconv.Itoa(b)
+}
+
+func writeCIDRRules(b *strings.Builder, tap string, cidrs []string, action string) {
+	for _, cidr := range cidrs {
+		family, ok := cidrFamily(cidr)
+		if !ok {
+			continue
+		}
+		match := "ip daddr"
+		if family == "ip6" {
+			match = "ip6 daddr"
+		}
+		if action == "drop" {
+			fmt.Fprintf(b, "    iifname %q %s %s drop\n", tap, match, cidr)
+			continue
+		}
+		proto := "tcp, udp, icmp"
+		if family == "ip6" {
+			proto = "tcp, udp, icmpv6"
+		}
+		fmt.Fprintf(b, "    iifname %q meta l4proto { %s } %s %s limit rate 20/second accept\n", tap, proto, match, cidr)
+	}
+}
+
+func cidrFamily(cidr string) (string, bool) {
+	ip, _, err := net.ParseCIDR(cidr)
+	if err != nil {
+		ip = net.ParseIP(strings.TrimSpace(cidr))
+		if ip == nil {
+			return "", false
+		}
+	}
+	if ip.To4() != nil {
+		return "ip", true
+	}
+	return "ip6", true
 }
 
 func defaultRun(ctx context.Context, name string, args []string, stdin string) error {

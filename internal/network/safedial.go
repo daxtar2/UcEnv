@@ -194,10 +194,20 @@ func (d *SafeDialer) checkIP(ip net.IP) error {
 	} else if blocked, why := d.blocked(ip); blocked {
 		return fmt.Errorf("%w: %s (%s)", ErrDialBlocked, ip, why)
 	}
-	if isPrivate(ip) && !d.ipInAllowNet(ip) {
+	if isPrivate(ip) && !d.ipInAllowNet(ip) && !d.explicitHost(ip) {
 		return fmt.Errorf("%w: %s (unauthorized private network)", ErrDialBlocked, ip)
 	}
 	return nil
+}
+
+func (d *SafeDialer) explicitHost(ip net.IP) bool {
+	for _, allow := range d.allowHosts {
+		parsed := net.ParseIP(allow.host)
+		if parsed != nil && canonicalIP(parsed).Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *SafeDialer) blocked(ip net.IP) (bool, string) {

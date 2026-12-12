@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -12,7 +13,10 @@ func TestReplayCommand(t *testing.T) {
 	eng := filepath.Join(dir, "engagement.yaml")
 	poc := filepath.Join(dir, "poc.json")
 	out := filepath.Join(dir, "result.json")
-	if err := os.WriteFile(eng, []byte(minimalEngagement), 0o644); err != nil {
+	engYAML := strings.Replace(minimalEngagement, `provider: mock`, "provider: mock\n    work_dir: /workspace", 1)
+	engYAML = strings.Replace(engYAML, `target_allow:
+      - "example.com:443"`, "target_allow:\n      - \"example.com:443\"\n  recorder:\n    output_dir: "+strconv.Quote(dir), 1)
+	if err := os.WriteFile(eng, []byte(engYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(poc, []byte(`{

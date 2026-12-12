@@ -415,6 +415,13 @@ func (p *Provider) Destroy(ctx context.Context, id runtime.SandboxID) error {
 		vm.stop()
 		vm.stop = nil
 	}
+	dir := vm.dir
+	vm.dir = ""
+	if dir != "" {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

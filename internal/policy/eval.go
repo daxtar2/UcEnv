@@ -39,6 +39,15 @@ func (e *Engine) EvalCommand(ctx context.Context, in CommandEvalInput) Decision 
 	return e.best(e.matches("command", "", in.Command, ""))
 }
 
+// ObserveCommand tells the loop breaker how the last command finished.
+// A success with new output clears that command's ineffective streak.
+func (e *Engine) ObserveCommand(sandboxID, command, output string, succeeded bool) {
+	if e == nil || e.loops == nil {
+		return
+	}
+	e.loops.Observe(sandboxID, command, output, succeeded)
+}
+
 // EvalNetwork is the pre-flight network gate.
 func (e *Engine) EvalNetwork(ctx context.Context, in NetworkEvalInput) Decision {
 	if err := ctx.Err(); err != nil {

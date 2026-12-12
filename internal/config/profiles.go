@@ -12,8 +12,12 @@ const (
 	// (?i) is applied so mixed-case paths cannot slip past the gate.
 	destructivePathPattern = `(?i)/(delete|remove|unlink|erase|destroy|clear|wipe|purge|truncate|factory[-_]reset)`
 	factoryResetPattern    = `(?i)/factory[-_]reset`
-	reconCommandPattern    = `(?i)^(?:sudo\s+)?(?:rm|mkfs|dd|shutdown|reboot|poweroff|halt)\b`
-	stagingCommandPattern  = `(?i)^(?:sudo\s+)?(?:mkfs|dd|shutdown|reboot|poweroff|halt)\b`
+	shellLead              = `(?:^|&&|\|\||[;&|]|` + "`" + `|(?:^|[\s;&|` + "`" + `])(?:sh|bash)\s+-c\s+['\"]?)`
+	reconVerbs             = `(?:rm|mkfs|dd|shutdown|reboot|poweroff|halt)`
+	stagingVerbs           = `(?:mkfs|dd|shutdown|reboot|poweroff|halt)`
+	sqlDestruction         = `\b(?:drop\s+(?:table|database)|truncate|flushall)\b`
+	reconCommandPattern    = `(?i)(?:` + shellLead + `\s*(?:sudo\s+)?` + reconVerbs + `\b|` + sqlDestruction + `)`
+	stagingCommandPattern  = `(?i)(?:` + shellLead + `\s*(?:sudo\s+)?` + stagingVerbs + `\b|` + sqlDestruction + `)`
 )
 
 func init() {

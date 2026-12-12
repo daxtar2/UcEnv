@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,7 +167,7 @@ func TestCleanReplayLocalTarget(t *testing.T) {
 		},
 		TimeoutSec: 5,
 	}
-	res, err := RunReplay(context.Background(), rt, spec, nil)
+	res, err := RunReplay(context.Background(), rt, spec, nil, &ReplayVia{Proxy: replayProxy(srv.URL)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,6 +217,50 @@ func (f *fakeClone) Exec(ctx context.Context, id runtime.SandboxID, req runtime.
 func (f *fakeClone) Destroy(ctx context.Context, id runtime.SandboxID) error {
 	f.destroyed = true
 	return nil
+}
+
+func TestScriptReplayFillsAttackTraffic(t *testing.T) {
+	dir := t.TempDir()
+	log, err := Open(filepath.Join(dir, "events.jsonl"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(RecordEvent{
+		EngagementID: "eng", SessionID: "replay-fixed", SandboxID: "sb", Kind: EventHTTP,
+		Data: map[string]any{"traffic_id": "t-replay", "method": "GET", "url": "http://target.test/ok", "status": 200, "resp_body": "from-log"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := RunReplay(context.Background(), &fakeClone{}, ReplaySpec{
+		EngagementID: "eng", SnapshotID: "snap-1", Kind: "script", Script: "echo hi", ReplayID: "replay-fixed",
+	}, nil, &ReplayVia{Log: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.AttackTraffic) != 1 || res.AttackTraffic[0].ID != "t-replay" || res.AttackTraffic[0].RespBody != "from-log" {
+		t.Fatalf("attack %+v", res.AttackTraffic)
+	}
+}
+
+func TestHTTPReplayRequiresProxy(t *testing.T) {
+	_, err := RunReplay(context.Background(), &fakeClone{}, ReplaySpec{
+		Kind: "http_sequence", Requests: []ReplayHTTPReq{{Method: "GET", URL: "http://127.0.0.1/"}},
+	}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "split-egress") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func replayProxy(raw string) http.Handler {
+	u, err := url.Parse(raw)
+	if err != nil {
+		panic(err)
+	}
+	return &network.Proxy{Target: &network.SafeDialer{
+		TargetAllow:             []string{u.Hostname()},
+		AllowLoopbackForTesting: true,
+		Channel:                 "target",
+	}}
 }
 
 func mustRead(t *testing.T, path string) string {
