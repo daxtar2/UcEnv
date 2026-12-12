@@ -99,7 +99,13 @@ func newReplayCmd() *cobra.Command {
 				return err
 			}
 			defer host.Close()
-			id, err := rt.Create(ctx, runtime.SandboxSpec{EngagementID: spec.EngagementID, SessionID: "replay-base"})
+			createSpec := runtime.SandboxSpec{EngagementID: spec.EngagementID, SessionID: "replay-base"}
+			teardown, err := attachNetDevice(ctx, host, createSpec.SessionID, &createSpec)
+			if err != nil {
+				return err
+			}
+			defer teardown()
+			id, err := rt.Create(ctx, createSpec)
 			if err != nil {
 				return err
 			}
@@ -111,7 +117,11 @@ func newReplayCmd() *cobra.Command {
 			if spec.SnapshotID == "" || spec.SnapshotID == "snap_init" {
 				spec.SnapshotID = string(snap)
 			}
-			result, err := recorder.RunReplay(ctx, rt, spec, hostScrub{host}, &recorder.ReplayVia{Proxy: host.Proxy, Log: host.Log})
+			result, err := recorder.RunReplay(ctx, rt, spec, hostScrub{host}, &recorder.ReplayVia{
+				Proxy: host.Proxy,
+				Log:   host.Log,
+				CAPEM: host.Spec.CACertPEM,
+			})
 			if err != nil {
 				return err
 			}

@@ -3,6 +3,8 @@ package recorder
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -31,6 +33,12 @@ type CloneRuntime interface {
 type ReplayVia struct {
 	Proxy http.Handler
 	Log   *Log
+	// CAPEM is the split-egress MITM root. https:// replay verifies against it.
+	CAPEM []byte
+}
+
+type caPEMSource interface {
+	CACertPEM() []byte
 }
 
 // RunReplay clones a clean snapshot, runs the PoC, diffs baseline vs attack, and destroys the clone.
@@ -86,7 +94,7 @@ func RunReplay(ctx context.Context, rt CloneRuntime, spec ReplaySpec, scrub Scru
 		if via == nil || via.Proxy == nil {
 			return nil, fmt.Errorf("replay: http_sequence requires the split-egress proxy")
 		}
-		client, closeProxy, err := proxyClient(via.Proxy, timeout)
+		client, closeProxy, err := proxyClient(via.Proxy, timeout, replayCAPEM(via))
 		if err != nil {
 			return nil, err
 		}
@@ -129,7 +137,21 @@ func RunReplay(ctx context.Context, rt CloneRuntime, spec ReplaySpec, scrub Scru
 	return result, nil
 }
 
-func proxyClient(proxy http.Handler, timeout time.Duration) (*http.Client, func(), error) {
+func replayCAPEM(via *ReplayVia) []byte {
+	if via == nil {
+		return nil
+	}
+	if len(via.CAPEM) > 0 {
+		return via.CAPEM
+	}
+	src, ok := via.Proxy.(caPEMSource)
+	if !ok || src == nil {
+		return nil
+	}
+	return src.CACertPEM()
+}
+
+func proxyClient(proxy http.Handler, timeout time.Duration, caPEM []byte) (*http.Client, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
@@ -137,9 +159,21 @@ func proxyClient(proxy http.Handler, timeout time.Duration) (*http.Client, func(
 	srv := &http.Server{Handler: proxy, ReadHeaderTimeout: timeout}
 	go func() { _ = srv.Serve(ln) }()
 	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String()}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if len(caPEM) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			_ = srv.Close()
+			return nil, nil, fmt.Errorf("replay: invalid CA PEM")
+		}
+		tlsCfg.RootCAs = pool
+	}
 	client := &http.Client{
-		Timeout:   timeout,
-		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: tlsCfg,
+		},
 	}
 	return client, func() { _ = srv.Close() }, nil
 }

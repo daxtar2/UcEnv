@@ -63,6 +63,14 @@ type Proxy struct {
 	trans   map[string]*http.Transport
 }
 
+// CACertPEM is the MITM root clients must trust for https:// replay.
+func (p *Proxy) CACertPEM() []byte {
+	if p == nil || p.CA == nil {
+		return nil
+	}
+	return p.CA.CertificatePEM()
+}
+
 // ServeHTTP handles a forward-proxy HTTP request or a CONNECT tunnel.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {

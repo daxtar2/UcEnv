@@ -317,6 +317,63 @@ func TestEnforcerSetupBeforeCreate(t *testing.T) {
 	}
 }
 
+func TestBindDefaultSandboxEntersHITL(t *testing.T) {
+	rt := mock.New()
+	engine, err := policy.NewEngine(policy.ProfileProdSafe, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitl, err := policy.NewService(rt, "reject", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHost(rt)
+	h.Engine = engine
+	h.HITL = hitl
+	t.Cleanup(h.Close)
+	id, err := rt.Create(context.Background(), runtime.SandboxSpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer up.Close()
+	_, port, _ := net.SplitHostPort(up.Listener.Addr().String())
+	proxy := &network.Proxy{Target: &network.SafeDialer{
+		TargetAllow: []string{"target.test"}, Channel: "target", AllowLoopbackForTesting: true,
+		Lookup: func(ctx context.Context, host string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("127.0.0.1")}, nil
+		},
+	}}
+	h.WireProxy(proxy)
+	req, _ := http.NewRequest(http.MethodDelete, "http://target.test:"+port+"/item", nil)
+	rr := httptest.NewRecorder()
+	proxy.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnavailableForLegalReasons || hits != 0 {
+		t.Fatalf("unbound default %d hits %d", rr.Code, hits)
+	}
+	h.BindDefaultSandbox(id)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			pending := hitl.ListPending()
+			if len(pending) > 0 {
+				_ = hitl.Decide(policy.ApprovalResolution{RequestID: pending[0].ID, Decision: policy.HITLApprove})
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	rr = httptest.NewRecorder()
+	proxy.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNoContent || hits != 1 {
+		t.Fatalf("bound default %d hits %d body %s", rr.Code, hits, rr.Body.String())
+	}
+}
+
 func TestRejectFeedbackInBlockMessage(t *testing.T) {
 	rt := mock.New()
 	engine, err := policy.NewEngine(policy.ProfileProdSafe, nil, nil)

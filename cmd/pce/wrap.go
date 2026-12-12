@@ -55,12 +55,17 @@ func newWrapCmd() *cobra.Command {
 			spec.WrappedCmd = strings.Fields(command)
 			spec.Env = envMap
 			spec.ExposePorts = append([]int(nil), expose...)
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+			defer stop()
+			teardown, err := attachNetDevice(ctx, host, spec.SessionID, &spec)
+			if err != nil {
+				return err
+			}
+			defer teardown()
 			var fwd wrapper.Forwarder
 			if tr := controlTransport(rt); tr != nil {
 				fwd = &wrapper.ProtocolForwarder{Transport: tr}
 			}
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
-			defer stop()
 			sess, err := wrapper.Start(ctx, wrapper.Options{
 				Runtime:      rt,
 				Spec:         spec,
@@ -75,6 +80,7 @@ func newWrapCmd() *cobra.Command {
 				return err
 			}
 			defer sess.Close()
+			host.BindDefaultSandbox(sess.Sandbox)
 			for _, port := range expose {
 				fmt.Fprintf(cmd.OutOrStdout(), "expose guest %d on http://%s\n", port, sess.Expose[port])
 			}

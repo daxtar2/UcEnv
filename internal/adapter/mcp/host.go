@@ -156,6 +156,21 @@ func (h *Host) PreFlight(ctx context.Context, channel string, req *http.Request)
 	return &network.BlockError{RuleID: d.RuleID, Reason: d.Reason}
 }
 
+// BindDefaultSandbox makes session "default" resolve to an existing sandbox.
+// Mode B has one workload and no X-PCE-Session header, so network L2 still
+// finds that sandbox and can Pause, ask, and Resume.
+func (h *Host) BindDefaultSandbox(id runtime.SandboxID) {
+	if h == nil || id == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessions == nil {
+		h.sessions = map[string]runtime.SandboxID{}
+	}
+	h.sessions["default"] = id
+}
+
 func (h *Host) lookupSandbox(sessionID string) runtime.SandboxID {
 	h.mu.Lock()
 	defer h.mu.Unlock()

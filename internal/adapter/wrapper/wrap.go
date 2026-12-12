@@ -180,7 +180,6 @@ func (s *Session) accept(ctx context.Context, ln net.Listener, port int) {
 
 func (s *Session) serveConn(ctx context.Context, client net.Conn, port int) {
 	defer client.Close()
-	_ = client.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := streamForward(ctx, s.forward, s.Sandbox, port, client); err != nil && !errors.Is(err, io.EOF) {
 		s.writeBad(client, err)
 	}
@@ -268,9 +267,16 @@ func streamForward(ctx context.Context, fwd Forwarder, sandbox runtime.SandboxID
 	var seq atomic.Int64
 	next := func() string { return strconv.FormatInt(seq.Add(1), 10) }
 	go func() {
+		<-ctx.Done()
+		_ = client.Close()
+	}()
+	go func() {
 		buf := make([]byte, 32*1024)
 		for {
-			_ = client.SetReadDeadline(time.Now().Add(30 * time.Second))
+			if ctx.Err() != nil {
+				errCh <- ctx.Err()
+				return
+			}
 			n, rerr := client.Read(buf)
 			if n > 0 {
 				c, derr := dial()
